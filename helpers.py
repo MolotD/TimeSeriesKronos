@@ -1,10 +1,18 @@
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pandas_ta_classic as ta
 from pandas._typing import DropKeep
+
+logger = logging.getLogger(__name__)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(message)s",
+)
 
 
 @dataclass(frozen=True)
@@ -215,7 +223,7 @@ def run_steps(
     return data
 
 
-def to_kronos(df: pd.DataFrame, columns: Columns) -> pd.DataFrame:
+def to_kronos_general(df: pd.DataFrame, columns: Columns) -> pd.DataFrame:
     kronos_columns = ("timestamps", "open", "high", "low", "close", "volume", "amount")
 
     """
@@ -242,3 +250,211 @@ def to_kronos(df: pd.DataFrame, columns: Columns) -> pd.DataFrame:
         result = result.assign(amount=0.0)
 
     return result[list(kronos_columns)].reset_index(drop=True)
+
+
+def load_csv(
+    path: str,
+    *,
+    datetime_format: str | None = None,
+    drop_duplicates: bool = True,
+) -> pd.DataFrame:
+    """
+    Загружает, валидирует и очищает OHLCV-CSV формата:
+        datetime,symbol,period,open,high,low,close,volume
+    """
+    df = pd.read_csv(path)
+
+    required = {"datetime", "symbol", "open", "high", "low", "close"}
+    missing = required - set(df.columns)
+    if missing:
+        raise KeyError(f"В CSV отсутствуют колонки: {sorted(missing)}")
+
+    initial_len = len(df)
+    prev = initial_len
+    dropped: list[tuple[str, int]] = []
+
+    def _step(name: str, new_len: int) -> None:
+        nonlocal prev
+        dropped.append((name, prev - new_len))
+        prev = new_len
+
+    # 1. datetime
+    df["datetime"] = pd.to_datetime(
+        df["datetime"], format=datetime_format, errors="coerce"
+    )
+    df = df.dropna(subset=["datetime"])
+    _step("невалидный datetime", len(df))
+
+    # 2. Числовые колонки
+    if "volume" not in df.columns:
+        df["volume"] = 0.0
+    ohlcv = ["open", "high", "low", "close", "volume"]
+    df[ohlcv] = (
+        df[ohlcv]
+        .apply(pd.to_numeric, errors="coerce")
+        .replace([np.inf, -np.inf], np.nan)
+    )
+    df = df.dropna(subset=[*ohlcv, "symbol"])
+    _step("нечисловые OHLCV / пустой symbol", len(df))
+
+    # 3. Валидность OHLC
+    df = df[
+        (df["high"] >= df["low"])
+        & (df["high"] >= df["open"])
+        & (df["high"] >= df["close"])
+        & (df["low"] <= df["open"])
+        & (df["low"] <= df["close"])
+    ]
+    _step("невалидные OHLC (high/low вне диапазона)", len(df))
+
+    # 4. Положительные цены
+    df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1)]
+    _step("неположительные цены", len(df))
+
+    # 5. Дедупликация + 6. сортировка
+    df = df.sort_values(["symbol", "datetime"], kind="mergesort")
+    if drop_duplicates:
+        df = df.drop_duplicates(subset=["symbol", "datetime"], keep="last")
+        _step("дубликаты (symbol, datetime)", len(df))
+
+    df = df.reset_index(drop=True)
+
+    total_dropped = initial_len - len(df)
+
+    logger.info(
+        "Загружено %s\nоставлено %s\nотброшено %s\nпериод: %s \n\t%s",
+        f"{initial_len:_}",
+        f"{len(df):_}",
+        f"{total_dropped:_}",
+        df["datetime"].min(),
+        df["datetime"].max(),
+    )
+    for name, count in dropped:
+        logger.info("• %-45s %s", name, f"{count:_}")
+    logger.info("")
+    return df
+
+
+def to_kronos(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Вход  (контракт load_csv): datetime, symbol, period, open, high, low, close, volume
+    Выход (контракт Kronos) : timestamp, symbol, open, high, low, close, volume, amount
+
+    period отбрасывается, amount добавляется нулём.
+    """
+    columns = [
+        "timestamp",
+        "symbol",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+    ]
+
+    df = df.rename(columns={"datetime": "timestamp"})
+    if "amount" not in df.columns:
+        df = df.assign(amount=0.0)
+
+    missing = [name for name in columns if name not in df.columns]
+    if missing:
+        raise KeyError(f"Для Kronos отсутствуют колонки: {missing}")
+
+    return df[columns].reset_index(drop=True)
+
+
+"""
+Контракт:
+    Вход:  DataFrame [symbol, timestamp, open, high, low, close, volume[, amount]]
+    Выход: DataFrame [symbol, timestamp, f_*]
+
+    Без look-ahead, без нормализации. NaN в warmup сохраняются —
+    downstream сам решает, dropna или маскировать.
+
+    Не сохраняется на диск — пересчитывается в build_dataset.py.
+
+Как добавить альфу:
+    Одна строка в FAST_ALPHAS: "f_имя": lambda df: <Series>.
+"""
+
+
+FAST_ALPHAS: dict[str, Callable[[pd.DataFrame], pd.Series]] = {
+    # --- MA deviation ---
+    "f_ma_dev_10": lambda df: _sma_deviation(df["close"], 10),
+    "f_ma_dev_20": lambda df: _sma_deviation(df["close"], 20),
+    "f_ma_dev_50": lambda df: _sma_deviation(df["close"], 50),
+    "f_ma_dev_100": lambda df: _sma_deviation(df["close"], 100),
+    "f_ma_dev_200": lambda df: _sma_deviation(df["close"], 200),
+    # --- RSI ---
+    "f_rsi_9": lambda df: ta.rsi(df["close"], length=9),
+    "f_rsi_14": lambda df: ta.rsi(df["close"], length=14),
+    "f_rsi_21": lambda df: ta.rsi(df["close"], length=21),
+    # --- NATR ---
+    # "f_natr_14": lambda df: ta.natr(df["high"], df["low"], df["close"], length=14),
+    # "f_natr_21": lambda df: ta.natr(df["high"], df["low"], df["close"], length=21),
+    # Примеры без периода:
+    # "f_macd_hist": lambda df: ta.macd(df["close"], 12, 26, 9).iloc[:, 1],
+}
+
+
+def fast_alpha_columns() -> list[str]:
+    """Имена f_*-колонок в порядке, в котором их вернёт compute_fast_alphas."""
+    return list(FAST_ALPHAS)
+
+
+def compute_fast_alphas(ohlcv: pd.DataFrame) -> pd.DataFrame:
+    """
+    Считает быстрые альфы из OHLCV.
+
+    Вход:  DataFrame с колонками symbol, timestamp, open, high, low, close, volume
+    Выход: DataFrame [symbol, timestamp, f_*] — выровнен построчно с ohlcv.
+
+    NaN в warmup сохраняются; downstream сам решает, что с ними делать.
+    """
+    required = {"timestamp", "symbol", "open", "high", "low", "close", "volume"}
+    missing = required - set(ohlcv.columns)
+    if missing:
+        raise KeyError(f"compute_fast_alphas: нет колонок {sorted(missing)}")
+
+    if not ohlcv["timestamp"].is_monotonic_increasing:
+        raise ValueError("compute_fast_alphas: timestamp должен быть отсортирован")
+
+    ohlcv = ohlcv.reset_index(drop=True)
+    out = ohlcv[["symbol", "timestamp"]].copy()
+
+    for name, build in FAST_ALPHAS.items():
+        series = build(ohlcv)
+        if series is None:
+            raise RuntimeError(f"{name}: функция расчета вернула None")
+        out[name] = series
+
+    return out
+
+
+def _sma_deviation(close: pd.Series, period: int) -> pd.Series:
+    ma = ta.sma(close, length=period)
+    return (close - ma) / ma.replace(0.0, np.nan)
+
+
+# def build_dataset(ohlcv: pd.DataFrame):
+#     hidden = pd.read_parquet(HIDDEN_PATH)  # [symbol, timestamp, h]
+#     stats = pd.read_parquet(STATS_PATH)  # [symbol, timestamp, mean, median, q_*, ...]
+#     hurst = pd.read_parquet(HURST_PATH)  # [symbol, timestamp, f_hurst_500]
+#     target = pd.read_parquet(TARGET_PATH)  # [symbol, timestamp, fwd_ret_1]
+#     fast = compute_fast_alphas(OHLCV)  # пересчёт, 50 мс
+
+#     df = (
+#         hidden.merge(stats, on=["symbol", "timestamp"], how="inner")
+#         .merge(hurst, on=["symbol", "timestamp"], how="inner")
+#         .merge(fast, on=["symbol", "timestamp"], how="inner")
+#         .merge(target, on=["symbol", "timestamp"], how="inner")
+#         .dropna()
+#     )
+#     # дальше train/val/test split и нормализация
+
+INPUT_PATH: str = "/mnt/e/TradingViewData/SPX 1D_20_000.csv"
+df = load_csv(INPUT_PATH)
+df = to_kronos(df)
+result = compute_fast_alphas(df)
+print(result[19000:19500])
